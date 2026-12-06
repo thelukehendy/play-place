@@ -1,5 +1,5 @@
 /* Play Place offline support: network-first pages, cached static assets. */
-const VERSION = 'pp-v1';
+const VERSION = 'pp-v2';
 const PAGES = `${VERSION}-pages`;
 const STATIC = `${VERSION}-static`;
 const SCOPE_URL = new URL('./', self.registration.scope).toString();

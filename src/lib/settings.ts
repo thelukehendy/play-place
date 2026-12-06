@@ -1,4 +1,4 @@
-const KEY = 'playplace.settings';
+const KEY = 'playplace.v2.settings';
 
 export type ThemeMode = 'auto' | 'light' | 'night';
 
@@ -22,7 +22,7 @@ const listeners = new Set<() => void>();
 export function getSettings(): Settings {
   if (cache) return cache;
   try {
-    const raw = localStorage.getItem(KEY);
+    const raw = localStorage.getItem(KEY) ?? localStorage.getItem('playplace.settings');
     cache = { ...DEFAULTS, ...(raw ? (JSON.parse(raw) as Partial<Settings>) : {}) };
   } catch {
     cache = { ...DEFAULTS };
@@ -50,5 +50,5 @@ export function applySettings() {
   const s = getSettings();
   const root = document.documentElement;
   root.dataset.theme = s.theme;
-  root.dataset.cb = s.colorblind ? 'on' : 'off';
+  root.dataset.cb = s.colorblind ? '1' : '0';
 }

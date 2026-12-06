@@ -1,4 +1,4 @@
-/** Tiny Web Audio + haptics helpers (no asset files). */
+/** Web Audio synth + iOS/Android haptics helpers (zero asset files). */
 import { getSettings } from './settings';
 
 let ctx: AudioContext | null = null;
@@ -22,16 +22,13 @@ function audio(): AudioContext | null {
 
 let iosHapticLabel: HTMLLabelElement | null = null;
 
-/**
- * iPhone Safari has no navigator.vibrate. Toggling a native <input switch>
- * fires the system haptic tick (iOS 17.4+), so use it as a fallback.
- */
 function iosTick() {
   try {
     if (!iosHapticLabel) {
       const label = document.createElement('label');
       label.setAttribute('aria-hidden', 'true');
-      label.style.cssText = 'position:fixed;left:-9999px;top:0;width:1px;height:1px;opacity:0;pointer-events:none;';
+      label.style.cssText =
+        'position:fixed;left:-9999px;top:0;width:1px;height:1px;opacity:0;pointer-events:none;';
       const input = document.createElement('input');
       input.type = 'checkbox';
       input.setAttribute('switch', '');
@@ -46,7 +43,7 @@ function iosTick() {
   }
 }
 
-export function haptic(pattern: number | number[] = 12) {
+export function haptic(pattern: number | number[] = 10) {
   if (!getSettings().haptics) return;
   try {
     if (typeof navigator.vibrate === 'function') {
@@ -70,8 +67,8 @@ export function haptic(pattern: number | number[] = 12) {
 function beep(
   freq: number,
   durationMs: number,
-  gain = 0.08,
-  type: OscillatorType = 'square',
+  gain = 0.075,
+  type: OscillatorType = 'triangle',
   delayMs = 0,
   slideTo?: number,
 ) {
@@ -82,88 +79,114 @@ function beep(
   osc.type = type;
   const t = ac.currentTime + delayMs / 1000;
   osc.frequency.setValueAtTime(freq, t);
-  if (slideTo) osc.frequency.exponentialRampToValueAtTime(slideTo, t + durationMs / 1000);
+  if (slideTo) osc.frequency.exponentialRampToValueAtTime(Math.max(40, slideTo), t + durationMs / 1000);
   g.gain.setValueAtTime(gain, t);
+  g.gain.exponentialRampToValueAtTime(0.001, t + durationMs / 1000);
   osc.connect(g);
   g.connect(ac.destination);
   osc.start(t);
-  g.gain.exponentialRampToValueAtTime(0.001, t + durationMs / 1000);
   osc.stop(t + durationMs / 1000 + 0.02);
 }
 
-export function sfxReady() {
-  haptic(10);
-  beep(660, 80, 0.07);
-}
-
-export function sfxCountdown(n: number) {
-  haptic(8);
-  beep(420 + n * 80, 90, 0.09);
-}
-
-export function sfxGo() {
-  haptic([20, 30, 20]);
-  beep(880, 140, 0.1, 'triangle');
-}
-
-export function sfxFinish() {
-  haptic([15, 40, 15]);
-  beep(523, 100, 0.08);
-  beep(659, 120, 0.08, 'square', 90);
+export function sfxUi() {
+  haptic(5);
+  beep(420, 40, 0.04, 'sine');
 }
 
 export function sfxTap() {
   haptic(6);
-  beep(520, 40, 0.05);
-}
-
-/** Soft UI tick for navigation buttons. */
-export function sfxUi() {
-  haptic(5);
-  beep(380, 35, 0.035, 'sine');
-}
-
-export function sfxGood() {
-  haptic(10);
-  beep(660, 70, 0.07, 'triangle');
-  beep(880, 90, 0.07, 'triangle', 60);
-}
-
-export function sfxBad() {
-  haptic([30, 30, 30]);
-  beep(220, 160, 0.08, 'sawtooth', 0, 140);
-}
-
-export function sfxClaim() {
-  haptic(14);
-  beep(740, 60, 0.07, 'triangle');
-  beep(988, 90, 0.07, 'triangle', 55);
-}
-
-export function sfxWin() {
-  haptic([20, 40, 20, 40, 40]);
-  [523, 659, 784, 1047].forEach((f, i) => beep(f, 160, 0.09, 'triangle', i * 110));
-}
-
-export function sfxLose() {
-  haptic([40, 60]);
-  [392, 349, 294].forEach((f, i) => beep(f, 200, 0.07, 'sine', i * 140));
-}
-
-export function sfxBest() {
-  haptic([20, 30, 20, 30, 60]);
-  [659, 784, 988, 1319].forEach((f, i) => beep(f, 130, 0.09, 'triangle', i * 90));
+  beep(560, 45, 0.055, 'triangle');
 }
 
 export function sfxPop() {
   haptic(8);
-  beep(300, 90, 0.08, 'sine', 0, 700);
+  beep(320, 85, 0.07, 'sine', 0, 740);
 }
 
-/**
- * Global click feedback: game cells get a tap, regular buttons a soft tick.
- * Elements can opt out with data-sfx="off" (they play their own sound).
- */
+export function sfxGood() {
+  haptic(12);
+  beep(640, 75, 0.07, 'triangle');
+  beep(880, 100, 0.07, 'triangle', 60);
+}
+
+export function sfxCombo(combo = 1) {
+  const c = Math.min(8, Math.max(1, combo));
+  const base = 480 * Math.pow(1.09, c - 1);
+  haptic(12);
+  beep(base, 80, 0.075, 'triangle', 0);
+  beep(base * 1.25, 110, 0.075, 'triangle', 55);
+}
+
+export function sfxBad() {
+  haptic([28, 28, 28]);
+  beep(230, 170, 0.08, 'sawtooth', 0, 130);
+}
+
+export function sfxAttack() {
+  haptic([18, 25, 22]);
+  beep(320, 90, 0.08, 'square', 0, 620);
+  beep(660, 120, 0.07, 'triangle', 80, 920);
+}
+
+export function sfxBoom() {
+  haptic([45, 40, 60]);
+  beep(160, 260, 0.12, 'sawtooth', 0, 45);
+  beep(110, 300, 0.1, 'square', 30, 42);
+}
+
+export function sfxEmote(kind: string) {
+  haptic(7);
+  switch (kind) {
+    case 'laugh':
+      beep(540, 60, 0.06, 'sine', 0);
+      beep(680, 60, 0.06, 'sine', 65);
+      beep(820, 80, 0.06, 'sine', 130);
+      break;
+    case 'fire':
+      beep(420, 130, 0.07, 'triangle', 0, 880);
+      break;
+    case 'shock':
+      beep(780, 140, 0.07, 'sine', 0, 340);
+      break;
+    case 'clap':
+      beep(520, 45, 0.06, 'triangle', 0);
+      beep(580, 55, 0.06, 'triangle', 85);
+      break;
+    case 'devil':
+      beep(340, 100, 0.07, 'sawtooth', 0, 260);
+      beep(280, 120, 0.07, 'sawtooth', 100, 420);
+      break;
+    default:
+      beep(620, 80, 0.06, 'triangle', 0, 840);
+  }
+}
+
+export function sfxCountdown(n: number) {
+  haptic(10);
+  beep(400 + (4 - Math.min(3, Math.max(1, n))) * 110, 110, 0.085, 'triangle');
+}
+
+export function sfxGo() {
+  haptic([20, 30, 25]);
+  beep(784, 90, 0.09, 'triangle', 0);
+  beep(1047, 170, 0.095, 'triangle', 75);
+}
+
+export function sfxWin() {
+  haptic([20, 35, 20, 35, 50]);
+  [523, 659, 784, 1047].forEach((f, i) => beep(f, 160, 0.085, 'triangle', i * 95));
+}
+
+export function sfxLose() {
+  haptic([35, 55]);
+  [392, 349, 277].forEach((f, i) => beep(f, 190, 0.07, 'sine', i * 130));
+}
+
+export function sfxUnlock() {
+  haptic([15, 25, 15, 25, 45]);
+  [587, 740, 880, 1175].forEach((f, i) => beep(f, 150, 0.085, 'triangle', i * 80));
+}
+
 export function installGlobalFeedback() {
   document.addEventListener(
     'click',
@@ -172,7 +195,7 @@ export function installGlobalFeedback() {
       const btn = target?.closest?.('button') as HTMLButtonElement | null;
       if (!btn || btn.disabled) return;
       if (btn.closest('[data-sfx="off"]')) return;
-      if (btn.classList.contains('btn') || btn.classList.contains('game-card')) sfxUi();
+      if (btn.classList.contains('btn-3d') || btn.classList.contains('nav-tab')) sfxUi();
       else sfxTap();
     },
     { capture: true },

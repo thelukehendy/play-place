@@ -10,7 +10,9 @@
     "test:mp": "node scripts/mp-scenarios.mjs"
   },
   "dependencies": {
+    "@types/qrcode-generator": "^0.0.16",
     "firebase": "^11.6.0",
+    "qrcode-generator": "^2.0.4",
     "react": "^19.0.0",
     "react-dom": "^19.0.0"
   },

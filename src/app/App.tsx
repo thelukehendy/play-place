@@ -1,392 +1,493 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Welcome } from './Welcome';
-import { Library } from './Library';
-import { SoloPlay } from './SoloPlay';
-import { RoomSession } from './RoomSession';
-import { Results, type SoloResult } from './Results';
-import { Stats } from './Stats';
+import { getGame } from '../games/registry';
+import type { GameFinishResult } from '../games/types';
+import { describeUnlock } from '../lib/avatar';
 import {
-  partyCanStart,
+  dailyGameId,
+  dailySeed,
+  getDailyStatus,
+  getPlayerId,
+  getProfile,
+  recordDailyOutcome,
+  recordMatchOutcome,
+  subscribeProfile,
+  todayKey,
+  type PlayerProfile,
+} from '../lib/profile';
+import { randomSeed } from '../lib/random';
+import { sfxEmote, sfxLose, sfxUnlock, sfxWin } from '../lib/sfx';
+import {
   createRoom,
-  getPresence,
-  isCountdownActive,
-  isMatchLive,
+  HEARTBEAT_MS,
+  heartbeat,
   joinRoom,
-  leaveRoom,
-  quitMatch,
-  setRoomGame,
-  startPartyGame,
+  removePlayer,
   subscribeRoom,
+  updatePlayerProfile,
+  type ReactionItem,
   type RoomData,
 } from '../multiplayer/rooms';
-import { usePartyLifecycle } from '../multiplayer/usePartyLifecycle';
 import { useWakeLock } from '../multiplayer/useWakeLock';
-import { ensureNickname, getOrCreatePlayerId } from '../lib/player';
-import { randomSeed } from '../lib/random';
-import { recordSolo } from '../lib/bests';
-import { dailySeed, getDailyStatus, recordDaily } from '../lib/daily';
-import { registerAvatars } from '../lib/avatars';
-import { Panel } from '../ui/Panel';
-import { Button } from '../ui/Button';
-import { PartyChatProvider } from './PartyChat';
-import { loadWordDict } from '../games/word-claim/dictionary';
+import { Character } from '../ui/Character';
+import { Confetti } from '../ui/Confetti';
+import { EmoteOverlay } from '../ui/EmoteOverlay';
+import { AvatarStudioView } from './AvatarStudioView';
+import { HomeView } from './HomeView';
+import { PartyView } from './PartyView';
+import { SettingsModal } from './SettingsModal';
+import { WelcomeView } from './WelcomeView';
 
-const ACTIVE_ROOM_KEY = 'playplace.activeRoom';
+type Tab = 'play' | 'party' | 'avatar' | 'daily';
 
-type Screen =
-  | { name: 'welcome' }
-  | { name: 'library' }
-  | { name: 'stats' }
-  | { name: 'solo'; gameId: string; key: number; daily?: string }
-  | { name: 'room' }
-  | { name: 'results'; result: SoloResult; daily?: string };
-
-function readRoomFromUrl(): string | null {
-  const params = new URLSearchParams(window.location.search);
-  const room = params.get('room');
-  return room ? room.toUpperCase() : null;
-}
-
-function readStoredRoom(): string | null {
-  try {
-    const v = localStorage.getItem(ACTIVE_ROOM_KEY);
-    return v ? v.toUpperCase() : null;
-  } catch {
-    return null;
-  }
-}
+type SoloSession = {
+  gameId: string;
+  seed: number;
+  isDaily: boolean;
+  result: GameFinishResult | null;
+};
 
 export function App() {
-  const inviteCode = useRef(readRoomFromUrl()).current;
-  const [screen, setScreen] = useState<Screen>({ name: 'welcome' });
+  const [myId] = useState(() => getPlayerId());
+  const [profile, setProfile] = useState<PlayerProfile>(() => getProfile());
+  const [tab, setTab] = useState<Tab>('play');
+  const [showSettings, setShowSettings] = useState(false);
+  const [solo, setSolo] = useState<SoloSession | null>(null);
   const [roomCode, setRoomCode] = useState<string | null>(null);
-  const [roomSnap, setRoomSnap] = useState<RoomData | null>(null);
-  const [matchKey, setMatchKey] = useState('');
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState('');
-  const [partyNote, setPartyNote] = useState('');
-  const recordedRun = useRef<number | null>(null);
+  const [room, setRoom] = useState<RoomData | null>(null);
+  const [errorBanner, setErrorBanner] = useState<string | null>(null);
+  const [toast, setToast] = useState<string | null>(null);
+  const [reactions, setReactions] = useState<ReactionItem[]>([]);
 
-  const goLibrary = useCallback(() => setScreen({ name: 'library' }), []);
-  /** "Home" means the games library — never bounce back through the splash. */
-  const goHome = useCallback(() => setScreen({ name: 'library' }), []);
+  const seenReactions = useRef(new Set<string>());
 
-  usePartyLifecycle(roomCode);
+  const [inviteCode, setInviteCode] = useState<string | null>(() => {
+    const code = new URLSearchParams(window.location.search).get('room');
+    return code ? code.trim().toUpperCase() : null;
+  });
 
-  const meInMatch = (() => {
-    if (!roomSnap || !roomCode) return false;
-    const me = roomSnap.players?.[getOrCreatePlayerId()];
-    if (!me || getPresence(me) !== 'playing') return false;
-    return isCountdownActive(roomSnap) || isMatchLive(roomSnap);
-  })();
-  useWakeLock(meInMatch);
+  useEffect(() => subscribeProfile(() => setProfile(getProfile())), []);
 
+  useWakeLock(Boolean(solo || (room && (room.status === 'playing' || room.status === 'countdown'))));
+
+  const showToast = useCallback((msg: string) => {
+    setToast(msg);
+    window.setTimeout(() => setToast((cur) => (cur === msg ? null : cur)), 3200);
+  }, []);
+
+  // Room subscription + heartbeat
   useEffect(() => {
-    void loadWordDict().catch(() => undefined);
-  }, []);
-
-  const bindRoom = useCallback((code: string) => {
-    const normalized = code.toUpperCase();
-    setRoomCode(normalized);
-    localStorage.setItem(ACTIVE_ROOM_KEY, normalized);
-    const url = new URL(window.location.href);
-    url.searchParams.set('room', normalized);
-    window.history.replaceState({}, '', url.toString());
-  }, []);
-
-  const clearRoomBinding = useCallback(() => {
-    setRoomCode(null);
-    setRoomSnap(null);
-    setMatchKey('');
-    localStorage.removeItem(ACTIVE_ROOM_KEY);
-    const url = new URL(window.location.href);
-    url.searchParams.delete('room');
-    window.history.replaceState({}, '', url.toString());
-  }, []);
-
-  // Live party sync: jump into matches only when you're actually playing.
-  useEffect(() => {
-    if (!roomCode) return;
-    const playerId = getOrCreatePlayerId();
-    return subscribeRoom(roomCode, (room) => {
-      setRoomSnap(room);
-      registerAvatars(room?.players);
-
-      if (!room) {
-        clearRoomBinding();
-        setPartyNote('Party ended.');
-        setScreen({ name: 'library' });
-        return;
-      }
-
-      if (!room.players?.[playerId]) {
-        clearRoomBinding();
-        setPartyNote('You were removed from the party.');
-        setScreen({ name: 'library' });
-        return;
-      }
-
-      const me = room.players[playerId];
-      const inMatchSeat = getPresence(me) === 'playing';
-
-      if ((isCountdownActive(room) || isMatchLive(room)) && inMatchSeat) {
-        // Stable across countdown→playing so the game view does not remount.
-        setMatchKey(`${room.gameId}:${room.seed}`);
-        setScreen((current) => (current.name === 'room' ? current : { name: 'room' }));
-        return;
-      }
-
-      if (room.status === 'results') {
-        // Keep match key stable. Do not force `room` screen — browsing Games
-        // while results are up must stay on Library (no toggle loop).
-        setMatchKey(`${room.gameId}:${room.seed}`);
+    if (!roomCode) {
+      setRoom(null);
+      return;
+    }
+    const unsub = subscribeRoom(roomCode, (data) => {
+      setRoom(data);
+      if (!data) {
+        setRoomCode(null);
+        window.history.replaceState({}, '', window.location.pathname);
       }
     });
-  }, [roomCode, clearRoomBinding]);
+    const hb = window.setInterval(() => void heartbeat(roomCode, myId), HEARTBEAT_MS);
+    return () => {
+      unsub();
+      clearInterval(hb);
+    };
+  }, [roomCode, myId]);
 
-  const finishWelcome = async () => {
-    ensureNickname();
-    // Only jump into a party from an invite link (?room=CODE).
-    // A stale localStorage room must not hijack a normal visit.
-    if (inviteCode) {
-      setBusy(true);
-      setError('');
-      try {
-        const player = { id: getOrCreatePlayerId(), name: ensureNickname() };
-        await joinRoom(inviteCode, player);
-        bindRoom(inviteCode);
-        setScreen({ name: 'room' });
-      } catch (err) {
-        clearRoomBinding();
-        setError(err instanceof Error ? err.message : String(err));
-        setScreen({ name: 'library' });
-      } finally {
-        setBusy(false);
-      }
-      return;
-    }
-    if (readStoredRoom()) {
-      clearRoomBinding();
-    }
-    setScreen({ name: 'library' });
-  };
-
-  const handleCreate = async (gameId: string) => {
-    setBusy(true);
-    setError('');
-    setPartyNote('');
-    try {
-      const player = { id: getOrCreatePlayerId(), name: ensureNickname() };
-      const room = await createRoom(gameId, player);
-      bindRoom(room.code);
-      setScreen({ name: 'room' });
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleJoin = async (code: string) => {
-    setBusy(true);
-    setError('');
-    setPartyNote('');
-    try {
-      const player = { id: getOrCreatePlayerId(), name: ensureNickname() };
-      const room = await joinRoom(code, player);
-      bindRoom(room.code);
-      setScreen({ name: 'room' });
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const quitMultiplayer = async () => {
-    const code = roomCode;
-    const playerId = getOrCreatePlayerId();
-    if (code) {
-      setBusy(true);
-      try {
-        await leaveRoom(code, playerId);
-      } catch {
-        /* still clear local binding */
-      } finally {
-        setBusy(false);
-      }
-    }
-    clearRoomBinding();
-    setPartyNote('');
-    setScreen({ name: 'library' });
-  };
-
-  const quitGame = async () => {
-    const code = roomCode;
-    if (!code) {
-      setScreen({ name: 'library' });
-      return;
-    }
-    try {
-      await quitMatch(code, getOrCreatePlayerId());
-    } catch {
-      /* still leave the match UI */
-    }
-    // Stay linked; lobby UI shows opted-out state (or library until next pull).
-    setScreen({ name: 'room' });
-  };
-
-  const playInRoom = async (gameId: string, opts?: { start: boolean }) => {
-    if (!roomCode) return;
-    setBusy(true);
-    setError('');
-    try {
-      const shouldStart =
-        opts?.start === true ||
-        (opts?.start !== false && !!roomSnap && partyCanStart(roomSnap));
-      if (shouldStart) {
-        if (roomSnap && !partyCanStart(roomSnap)) {
-          setError('Friends need to ready up before starting.');
-          return;
-        }
-        await startPartyGame(roomCode, gameId);
-      } else {
-        await setRoomGame(roomCode, gameId);
-      }
-      setScreen({ name: 'room' });
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const playerId = getOrCreatePlayerId();
-  const isHost = !!(roomSnap && roomSnap.hostId === playerId);
-  const hostDisplayName = roomSnap?.players?.[roomSnap.hostId]?.name ?? 'Host';
-
-  const showPartyChat = !!roomCode && screen.name !== 'welcome';
-
+  // Live floating reactions observer
   useEffect(() => {
-    window.scrollTo(0, 0);
-    document.documentElement.scrollTop = 0;
-    document.body.scrollTop = 0;
-  }, [screen.name]);
+    if (!room?.reactions) return;
+    const now = Date.now();
+    const fresh: ReactionItem[] = [];
+    for (const r of Object.values(room.reactions)) {
+      if (seenReactions.current.has(r.id)) continue;
+      seenReactions.current.add(r.id);
+      if (now - r.at < 8000) {
+        fresh.push(r);
+        sfxEmote(r.kind);
+      }
+    }
+    if (fresh.length) {
+      setReactions((prev) => [...prev, ...fresh]);
+      window.setTimeout(() => {
+        const ids = new Set(fresh.map((f) => f.id));
+        setReactions((prev) => prev.filter((p) => !ids.has(p.id)));
+      }, 2600);
+    }
+  }, [room?.reactions]);
+
+  const handleJoinCode = useCallback(
+    async (rawCode: string) => {
+      try {
+        setErrorBanner(null);
+        const cur = getProfile();
+        const joined = await joinRoom(rawCode, {
+          id: myId,
+          name: cur.name,
+          avatar: cur.avatar,
+        });
+        setRoomCode(joined.code);
+        setSolo(null);
+        setInviteCode(null);
+        setTab('party');
+        window.history.replaceState({}, '', `${window.location.pathname}?room=${joined.code}`);
+      } catch (err) {
+        setErrorBanner(err instanceof Error ? err.message : 'Could not join party.');
+      }
+    },
+    [myId],
+  );
+
+  // Auto-join invite link once onboarded
+  useEffect(() => {
+    if (profile.onboarded && inviteCode && !roomCode) {
+      void handleJoinCode(inviteCode);
+    }
+  }, [profile.onboarded, inviteCode, roomCode, handleJoinCode]);
+
+  const handleHostParty = async (gameId = 'duo-drop', withBot = false) => {
+    try {
+      setErrorBanner(null);
+      const cur = getProfile();
+      const created = await createRoom(
+        { id: myId, name: cur.name, avatar: cur.avatar },
+        { gameId, mode: withBot ? 'free' : 'cup3', withBot },
+      );
+      setRoomCode(created.code);
+      setSolo(null);
+      setTab('party');
+      window.history.replaceState({}, '', `${window.location.pathname}?room=${created.code}`);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : 'Could not create party.');
+    }
+  };
+
+  const handleLeaveRoom = async () => {
+    if (!roomCode) return;
+    const c = roomCode;
+    setRoomCode(null);
+    setRoom(null);
+    window.history.replaceState({}, '', window.location.pathname);
+    await removePlayer(c, myId);
+  };
+
+  const handleStartSolo = (gameId: string) => {
+    setSolo({ gameId, seed: randomSeed(), isDaily: false, result: null });
+  };
+
+  const handleStartDaily = () => {
+    const key = todayKey();
+    const gId = dailyGameId(key);
+    setSolo({ gameId: gId, seed: dailySeed(key, gId), isDaily: true, result: null });
+  };
+
+  const handleRecordResult = useCallback(
+    (gameId: string, result: GameFinishResult, playerCount: number) => {
+      const g = getGame(gameId);
+      const won = result.winnerId === myId;
+      const { newUnlocks } = recordMatchOutcome({
+        gameId,
+        gameTitle: g.title,
+        won,
+        players: playerCount,
+        summary: result.summary,
+        soloScore: result.soloScore,
+      });
+      if (newUnlocks.length) {
+        sfxUnlock();
+        showToast(`🎁 Unlocked ${describeUnlock(newUnlocks[0])}!`);
+      }
+    },
+    [myId, showToast],
+  );
+
+  const inActiveGame = Boolean(
+    solo || (room && (room.status === 'playing' || room.status === 'countdown')),
+  );
+
+  if (!profile.onboarded) {
+    return (
+      <main className="pp-shell">
+        <WelcomeView
+          profile={profile}
+          inviteCode={inviteCode}
+          onDone={() => {
+            if (inviteCode) void handleJoinCode(inviteCode);
+          }}
+          onOpenStudio={() => setTab('avatar')}
+        />
+      </main>
+    );
+  }
+
+  const daily = getDailyStatus();
+  const dailyGame = getGame(daily.gameId);
 
   return (
-    <PartyChatProvider code={showPartyChat ? roomCode : null}>
-      <div className="app-shell">
-        {error ? (
-          <Panel>
-            <p style={{ fontWeight: 800, marginBottom: 10 }}>{error}</p>
-            <Button
-              variant="ghost"
-              block
+    <div className={`pp-shell ${inActiveGame ? 'in-game' : ''}`}>
+      {toast ? <div className="pp-toast-banner">{toast}</div> : null}
+      <EmoteOverlay items={reactions} />
+
+      <header className="pp-topbar">
+        <button
+          type="button"
+          className="pp-brand"
+          onClick={() => {
+            setSolo(null);
+            setTab('play');
+          }}
+        >
+          <span className="pp-brand-badge">🎮</span>
+          <span className="pp-brand-title">Play Place</span>
+        </button>
+
+        <nav className="pp-top-nav" aria-label="Primary navigation">
+          {(
+            [
+              ['play', '🎮 Play'],
+              ['party', room ? `🎉 Party (${room.code})` : '👥 Party'],
+              ['avatar', '🎨 Avatar'],
+              ['daily', '📅 Daily'],
+            ] as [Tab, string][]
+          ).map(([id, label]) => (
+            <button
+              key={id}
+              type="button"
+              className={`btn-3d sm ${tab === id && !solo ? 'gold' : ''}`}
               onClick={() => {
-                setError('');
-                setScreen({ name: 'library' });
+                setSolo(null);
+                setTab(id);
               }}
             >
-              OK
-            </Button>
-          </Panel>
-        ) : null}
+              {label}
+            </button>
+          ))}
+        </nav>
 
-        {partyNote && !error ? (
-          <Panel>
-            <p style={{ fontWeight: 800, marginBottom: 10 }}>{partyNote}</p>
-            <Button variant="ghost" block onClick={() => setPartyNote('')}>
-              OK
-            </Button>
-          </Panel>
-        ) : null}
-
-        {busy && screen.name === 'welcome' ? (
-          <Panel>
-            <p className="muted">Joining room…</p>
-          </Panel>
-        ) : null}
-
-        {screen.name === 'welcome' ? (
-          <Welcome invited={!!inviteCode} onContinue={() => finishWelcome()} />
-        ) : null}
-
-        {screen.name === 'library' ? (
-          <Library
-            onBack={goHome}
-            onSolo={(gameId) => setScreen({ name: 'solo', gameId, key: randomSeed() })}
-            onDaily={() => {
-              const status = getDailyStatus();
-              setScreen({
-                name: 'solo',
-                gameId: status.gameId,
-                key: randomSeed(),
-                daily: status.dateKey,
-              });
+        <div className="pp-top-actions">
+          <button
+            type="button"
+            className="pp-profile-pill"
+            onClick={() => {
+              setSolo(null);
+              setTab('avatar');
             }}
-            onCreateRoom={handleCreate}
-            onJoinRoom={handleJoin}
-            activeRoom={roomCode}
-            isHost={isHost}
-            hostDisplayName={hostDisplayName}
-            onLobby={() => setScreen({ name: 'room' })}
-            onQuitMultiplayer={quitMultiplayer}
-            onPlayInRoom={playInRoom}
-            onStats={() => setScreen({ name: 'stats' })}
-          />
-        ) : null}
+          >
+            <Character config={profile.avatar} size={28} mood="happy" />
+            <span>{profile.name}</span>
+          </button>
+          <button
+            type="button"
+            className="icon-btn"
+            aria-label="Settings"
+            onClick={() => setShowSettings(true)}
+          >
+            ⚙
+          </button>
+        </div>
+      </header>
 
-        {screen.name === 'stats' ? <Stats onBack={goLibrary} /> : null}
+      {errorBanner ? (
+        <div
+          className="card"
+          style={{
+            background: '#fee2e2',
+            color: '#1b2434',
+            display: 'flex',
+            justifyContent: 'space-between',
+            alignItems: 'center',
+          }}
+        >
+          <strong>⚠️ {errorBanner}</strong>
+          <button type="button" className="btn-3d sm" onClick={() => setErrorBanner(null)}>
+            Dismiss
+          </button>
+        </div>
+      ) : null}
 
-        {screen.name === 'solo' ? (
-          <SoloPlay
-            key={screen.key}
-            runId={screen.key}
-            gameId={screen.gameId}
-            fixedSeed={
-              screen.daily ? dailySeed(screen.daily, screen.gameId) : undefined
+      <main style={{ flex: 1 }}>
+        {solo ? (
+          (() => {
+            const g = getGame(solo.gameId);
+            if (solo.result) {
+              const won = solo.result.winnerId === myId;
+              return (
+                <div className="card pop-in" style={{ maxWidth: 520, margin: '0 auto', textAlign: 'center', display: 'flex', flexDirection: 'column', gap: 12 }}>
+                  <Confetti active={won} />
+                  <div style={{ fontSize: 40 }}>{g.emoji}</div>
+                  <h2>{won ? '🎉 Victory!' : 'Good Run!'}</h2>
+                  <p style={{ fontWeight: 800, color: 'var(--muted)' }}>{solo.result.summary}</p>
+                  <div style={{ margin: '4px auto' }}>
+                    <Character config={profile.avatar} size={92} crown={won} mood={won ? 'excited' : 'happy'} />
+                  </div>
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                    {solo.result.standings.map((s) => (
+                      <div
+                        key={s.playerId}
+                        style={{
+                          display: 'flex',
+                          justifyContent: 'space-between',
+                          padding: '7px 10px',
+                          borderRadius: 12,
+                          background: s.playerId === myId ? 'var(--surface-tint)' : 'var(--surface-alt)',
+                          border: '2px solid var(--border)',
+                          fontWeight: 800,
+                          fontSize: 13,
+                        }}
+                      >
+                        <span>
+                          #{s.rank} {s.name}
+                        </span>
+                        <span>{s.scoreLabel}</span>
+                      </div>
+                    ))}
+                  </div>
+                  <div style={{ display: 'flex', gap: 8 }}>
+                    <button
+                      type="button"
+                      className="btn-3d mint"
+                      style={{ flex: 1 }}
+                      onClick={() =>
+                        setSolo({
+                          ...solo,
+                          seed: solo.isDaily ? solo.seed : randomSeed(),
+                          result: null,
+                        })
+                      }
+                    >
+                      🔁 Play Again
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-3d"
+                      style={{ flex: 1 }}
+                      onClick={() => setSolo(null)}
+                    >
+                      Back to Games
+                    </button>
+                  </div>
+                </div>
+              );
             }
-            onExit={goLibrary}
-            onResults={({ gameId, title, payload }) => {
-              if (recordedRun.current === screen.key) return;
-              recordedRun.current = screen.key;
-              const record = recordSolo(gameId, payload.score);
-              const daily = screen.daily
-                ? {
-                    ...recordDaily(screen.daily, gameId, payload.score),
-                    dateKey: screen.daily,
-                  }
-                : undefined;
-              setScreen({
-                name: 'results',
-                daily: screen.daily,
-                result: { gameId, title, payload, record, daily },
-              });
+
+            return (
+              <div className="card pp-stage-card" style={{ maxWidth: 620, margin: '0 auto' }}>
+                <div className="pp-stage-head">
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                    <span style={{ fontSize: 24 }}>{g.emoji}</span>
+                    <div>
+                      <h3 style={{ fontSize: 18 }}>{g.title}</h3>
+                      <div style={{ fontSize: 11, fontWeight: 800, color: 'var(--muted)' }}>
+                        {solo.isDaily ? '📅 Daily Challenge' : 'Solo Run'}
+                      </div>
+                    </div>
+                  </div>
+                  <button type="button" className="btn-3d sm" onClick={() => setSolo(null)}>
+                    Exit
+                  </button>
+                </div>
+
+                <g.Component
+                  key={solo.seed}
+                  mode="solo"
+                  seed={solo.seed}
+                  myId={myId}
+                  isHost
+                  participants={[{ id: myId, name: profile.name, avatar: profile.avatar }]}
+                  onComplete={(res) => {
+                    if (res.winnerId === myId) sfxWin();
+                    else sfxLose();
+                    handleRecordResult(solo.gameId, res, res.standings.length);
+                    if (solo.isDaily && res.soloScore) {
+                      const dRes = recordDailyOutcome(todayKey(), solo.gameId, res.soloScore);
+                      if (dRes.newUnlocks.length) {
+                        sfxUnlock();
+                        showToast(`🎁 Daily Unlock: ${describeUnlock(dRes.newUnlocks[0])}!`);
+                      }
+                    }
+                    setSolo((cur) => (cur ? { ...cur, result: res } : null));
+                  }}
+                />
+              </div>
+            );
+          })()
+        ) : tab === 'party' ? (
+          <PartyView
+            room={room}
+            myId={myId}
+            profile={profile}
+            onHostParty={(gId, bot) => void handleHostParty(gId, bot)}
+            onJoinCode={(c) => void handleJoinCode(c)}
+            onLeaveRoom={() => void handleLeaveRoom()}
+            onRecordResult={handleRecordResult}
+          />
+        ) : tab === 'avatar' ? (
+          <AvatarStudioView
+            profile={profile}
+            onSyncParty={(name, avatar) => {
+              if (room) void updatePlayerProfile(room.code, myId, { name, avatar });
             }}
           />
-        ) : null}
-
-        {screen.name === 'results' ? (
-          <Results
-            result={screen.result}
-            onAgain={() =>
-              setScreen({ name: 'solo', gameId: screen.result.gameId, key: randomSeed() })
-            }
-            onLibrary={goLibrary}
+        ) : tab === 'daily' ? (
+          <div className="card" style={{ maxWidth: 520, margin: '0 auto', display: 'flex', flexDirection: 'column', gap: 12, textAlign: 'center' }}>
+            <div style={{ fontSize: 44 }}>{dailyGame.emoji}</div>
+            <h2>📅 Daily Challenge</h2>
+            <p style={{ fontWeight: 800, color: 'var(--muted)' }}>
+              Today&apos;s Spotlight: <strong>{dailyGame.title}</strong> — {dailyGame.rule}
+            </p>
+            <div style={{ display: 'flex', justifyContent: 'center', gap: 10 }}>
+              <span className="pp-stat-pill">🔥 Streak: {daily.streak}</span>
+              <span className="pp-stat-pill">🏅 Best Streak: {daily.bestStreak}</span>
+            </div>
+            {daily.today ? (
+              <div className="pp-stat-pill" style={{ background: '#fef08a', color: '#1b2434' }}>
+                Today&apos;s Score: {daily.today.label}
+              </div>
+            ) : null}
+            <button type="button" className="btn-3d coral" onClick={handleStartDaily}>
+              {daily.today ? 'Play Daily Again' : 'Play Daily Challenge!'}
+            </button>
+          </div>
+        ) : (
+          <HomeView
+            profile={profile}
+            inRoomCode={roomCode}
+            onHostParty={(gId, bot) => void handleHostParty(gId, bot)}
+            onJoinCode={(c) => void handleJoinCode(c)}
+            onStartSolo={handleStartSolo}
+            onOpenDaily={handleStartDaily}
+            onOpenParty={() => setTab('party')}
           />
-        ) : null}
+        )}
+      </main>
 
-        {screen.name === 'room' && roomCode ? (
-          <RoomSession
-            key={matchKey || roomCode}
-            code={roomCode}
-            onBrowseGames={goLibrary}
-            onQuitGame={quitGame}
-            onLeaveParty={quitMultiplayer}
-            onHostPickGame={playInRoom}
-          />
-        ) : null}
-      </div>
-    </PartyChatProvider>
+      {!inActiveGame ? (
+        <nav className="pp-bottom-nav" aria-label="Bottom navigation">
+          {(
+            [
+              ['play', '🎮', 'Play'],
+              ['party', '👥', 'Party'],
+              ['avatar', '🎨', 'Avatar'],
+              ['daily', '📅', 'Daily'],
+            ] as [Tab, string, string][]
+          ).map(([id, ico, label]) => (
+            <button
+              key={id}
+              type="button"
+              className={`nav-tab ${tab === id ? 'active' : ''}`}
+              onClick={() => setTab(id)}
+            >
+              <span className="ico">{ico}</span>
+              <span>{label}</span>
+              {id === 'party' && room ? (
+                <span className="nav-badge">{Object.keys(room.players).length}</span>
+              ) : null}
+            </button>
+          ))}
+        </nav>
+      ) : null}
+
+      <SettingsModal open={showSettings} profile={profile} onClose={() => setShowSettings(false)} />
+    </div>
   );
 }

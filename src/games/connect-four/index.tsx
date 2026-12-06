@@ -1,426 +1,308 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import type {
-  GameDefinition,
-  PlayerInfo,
-  ScoreValue,
-  SoloGameProps,
-  TurnGameProps,
-} from '../types';
-import { Rules } from '../../ui/GameChrome';
-import {
-  SEAT_GLYPHS,
-  TurnBanner,
-  TurnRoster,
-  useOutcomeSound,
-  useYourTurnPing,
-} from '../../ui/TurnChrome';
-import { sfxBad, sfxPop } from '../../lib/sfx';
-import './ConnectFour.css';
+import { makeBotAvatar } from '../../lib/avatar';
+import { sfxBad, sfxGood, sfxPop } from '../../lib/sfx';
+import { patchGameState } from '../../multiplayer/rooms';
+import { Character } from '../../ui/Character';
+import { buildStandings, type GameParticipant, type GameStageProps } from '../types';
 
-const COLS = 7;
-const ROWS = 6;
-const MAX_PLAYERS = 4;
+const DISC_COLORS = ['#ff5b5b', '#fbbf24', '#22c55e', '#8b5cf6', '#ec4899', '#1fa8eb'];
+const TURN_MS = 15_000;
 
-export type C4State = {
-  /** 0 = empty, 1..4 = seat owner */
-  cells: number[];
-  turn: number;
-  playerCount: number;
-  over: boolean;
-  /** Winning seat (1..4) or 0 for none / draw. */
-  winner: number;
-  win: number[];
-  last: number;
-  seq: number;
+type C4State = {
+  cols: number;
+  rows: number;
+  board: number[]; // -1 empty, else roster index
+  turnIdx: number;
+  turnEndsAt: number;
+  winLine: number[];
+  winnerIdx: number | null;
+  done?: boolean;
 };
 
-const idx = (r: number, c: number) => r * COLS + c;
-
-export function createC4State(_seed: number, players: PlayerInfo[]): C4State {
-  const human = Math.min(MAX_PLAYERS, Math.max(1, players.length));
-  return {
-    cells: Array(COLS * ROWS).fill(0),
-    turn: 0,
-    playerCount: human === 1 ? 2 : human,
-    over: false,
-    winner: 0,
-    win: [],
-    last: -1,
-    seq: 0,
-  };
-}
-
-function dropRow(cells: number[], col: number): number {
-  for (let r = ROWS - 1; r >= 0; r--) if (!cells[idx(r, col)]) return r;
-  return -1;
-}
-
-const DIRS: [number, number][] = [
-  [0, 1],
-  [1, 0],
-  [1, 1],
-  [1, -1],
-];
-
-function findWin(cells: number[], r: number, c: number): number[] | null {
-  const owner = cells[idx(r, c)];
-  if (!owner) return null;
-  for (const [dr, dc] of DIRS) {
-    const line = [idx(r, c)];
-    for (const sign of [1, -1]) {
-      let rr = r + dr * sign;
-      let cc = c + dc * sign;
-      while (rr >= 0 && rr < ROWS && cc >= 0 && cc < COLS && cells[idx(rr, cc)] === owner) {
-        line.push(idx(rr, cc));
-        rr += dr * sign;
-        cc += dc * sign;
+function findWinLine(board: number[], cols: number, rows: number): { winnerIdx: number; line: number[] } | null {
+  const dirs = [
+    [1, 0],
+    [0, 1],
+    [1, 1],
+    [1, -1],
+  ];
+  for (let r = 0; r < rows; r++) {
+    for (let c = 0; c < cols; c++) {
+      const p = board[r * cols + c];
+      if (p < 0) continue;
+      for (const [dc, dr] of dirs) {
+        const line = [r * cols + c];
+        let ok = true;
+        for (let k = 1; k < 4; k++) {
+          const nr = r + dr * k;
+          const nc = c + dc * k;
+          if (nr < 0 || nr >= rows || nc < 0 || nc >= cols || board[nr * cols + nc] !== p) {
+            ok = false;
+            break;
+          }
+          line.push(nr * cols + nc);
+        }
+        if (ok) return { winnerIdx: p, line };
       }
     }
-    if (line.length >= 4) return line;
   }
   return null;
 }
 
-export function applyDrop(state: C4State, col: number): C4State {
-  if (state.over) return state;
-  const r = dropRow(state.cells, col);
-  if (r < 0) return state;
-  const owner = state.turn + 1;
-  const cells = [...state.cells];
-  cells[idx(r, col)] = owner;
-  const win = findWin(cells, r, col);
-  const full = cells.every(Boolean);
+function dropRow(board: number[], cols: number, rows: number, col: number): number {
+  for (let r = rows - 1; r >= 0; r--) {
+    if (board[r * cols + col] < 0) return r;
+  }
+  return -1;
+}
+
+function pickSmartCol(board: number[], cols: number, rows: number, botIdx: number): number {
+  const valid: number[] = [];
+  for (let c = 0; c < cols; c++) if (dropRow(board, cols, rows, c) >= 0) valid.push(c);
+  if (!valid.length) return -1;
+
+  // 1. Winning move
+  for (const c of valid) {
+    const r = dropRow(board, cols, rows, c);
+    const copy = [...board];
+    copy[r * cols + c] = botIdx;
+    if (findWinLine(copy, cols, rows)?.winnerIdx === botIdx) return c;
+  }
+  // 2. Block any opponent win
+  for (const c of valid) {
+    const r = dropRow(board, cols, rows, c);
+    for (let opp = 0; opp < 6; opp++) {
+      if (opp === botIdx) continue;
+      const copy = [...board];
+      copy[r * cols + c] = opp;
+      if (findWinLine(copy, cols, rows)?.winnerIdx === opp) return c;
+    }
+  }
+  // 3. Center bias
+  const center = Math.floor(cols / 2);
+  valid.sort((a, b) => Math.abs(a - center) - Math.abs(b - center));
+  return Math.random() < 0.72 ? valid[0] : valid[Math.floor(Math.random() * valid.length)];
+}
+
+function initC4(rosterLen: number): C4State {
+  const cols = rosterLen > 2 ? 8 : 7;
+  const rows = rosterLen > 2 ? 7 : 6;
   return {
-    ...state,
-    cells,
-    turn: win || full ? state.turn : (state.turn + 1) % state.playerCount,
-    over: !!win || full,
-    winner: win ? owner : 0,
-    win: win ?? [],
-    last: idx(r, col),
-    seq: state.seq + 1,
+    cols,
+    rows,
+    board: Array(cols * rows).fill(-1),
+    turnIdx: 0,
+    turnEndsAt: Date.now() + TURN_MS,
+    winLine: [],
+    winnerIdx: null,
   };
 }
 
-/* ---------- CPU (seat 2 in solo) ---------- */
+export function ConnectFourGame({
+  mode,
+  seed,
+  myId,
+  isHost,
+  participants,
+  room,
+  onComplete,
+}: GameStageProps) {
+  const roster = useMemo<GameParticipant[]>(() => {
+    if (mode === 'solo' && participants.length < 2) {
+      return [
+        participants[0],
+        { id: 'cpu_c4', name: 'RoboDrop', avatar: makeBotAvatar(0), isBot: true },
+      ];
+    }
+    return participants;
+  }, [mode, participants]);
 
-function windowsScore(cells: number[], me: number, opp: number): number {
-  let score = 0;
-  const check = (a: number, b: number, c: number, d: number) => {
-    const w = [cells[a], cells[b], cells[c], cells[d]];
-    const mine = w.filter((x) => x === me).length;
-    const theirs = w.filter((x) => x === opp).length;
-    if (mine && theirs) return;
-    if (mine === 4) score += 1000;
-    else if (mine === 3) score += 12;
-    else if (mine === 2) score += 3;
-    if (theirs === 3) score -= 14;
-    else if (theirs === 2) score -= 3;
+  const [localState, setLocalState] = useState<C4State>(() => initC4(roster.length));
+  const [now, setNow] = useState(Date.now());
+  const doneRef = useRef(false);
+
+  const state: C4State =
+    mode === 'party' && room?.gameState && Array.isArray((room.gameState as C4State).board)
+      ? (room.gameState as C4State)
+      : localState;
+
+  const stateRef = useRef(state);
+  stateRef.current = state;
+
+  useEffect(() => {
+    doneRef.current = false;
+    if (mode === 'solo') setLocalState(initC4(roster.length));
+    else if (isHost && room && !Array.isArray((room.gameState as C4State | null)?.board)) {
+      void patchGameState(room.code, initC4(roster.length) as unknown as Record<string, unknown>);
+    }
+  }, [mode, seed, isHost, room?.code, roster.length]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  useEffect(() => {
+    const id = window.setInterval(() => setNow(Date.now()), 150);
+    return () => clearInterval(id);
+  }, []);
+
+  const commit = (next: C4State) => {
+    if (mode === 'solo') setLocalState(next);
+    else if (room) void patchGameState(room.code, next as unknown as Record<string, unknown>);
   };
-  for (let r = 0; r < ROWS; r++)
-    for (let c = 0; c < COLS; c++) {
-      if (c + 3 < COLS) check(idx(r, c), idx(r, c + 1), idx(r, c + 2), idx(r, c + 3));
-      if (r + 3 < ROWS) check(idx(r, c), idx(r + 1, c), idx(r + 2, c), idx(r + 3, c));
-      if (r + 3 < ROWS && c + 3 < COLS)
-        check(idx(r, c), idx(r + 1, c + 1), idx(r + 2, c + 2), idx(r + 3, c + 3));
-      if (r + 3 < ROWS && c - 3 >= 0)
-        check(idx(r, c), idx(r + 1, c - 1), idx(r + 2, c - 2), idx(r + 3, c - 3));
+
+  const playColumn = (col: number, actorIdx: number) => {
+    const cur = stateRef.current;
+    if (cur.done || cur.turnIdx !== actorIdx) return;
+    const r = dropRow(cur.board, cur.cols, cur.rows, col);
+    if (r < 0) {
+      sfxBad();
+      return;
     }
-  for (let r = 0; r < ROWS; r++) {
-    if (cells[idx(r, 3)] === me) score += 3;
-    else if (cells[idx(r, 3)] === opp) score -= 3;
-  }
-  return score;
-}
+    const nextBoard = [...cur.board];
+    nextBoard[r * cur.cols + col] = actorIdx;
+    const win = findWinLine(nextBoard, cur.cols, cur.rows);
+    const full = nextBoard.every((v) => v >= 0);
 
-function search(
-  cells: number[],
-  depth: number,
-  alpha: number,
-  beta: number,
-  maximizing: boolean,
-  me: number,
-  opp: number,
-): number {
-  const order = [3, 2, 4, 1, 5, 0, 6];
-  const moves = order.filter((c) => dropRow(cells, c) >= 0);
-  if (moves.length === 0) return 0;
-  if (depth === 0) return windowsScore(cells, me, opp);
-  let best = maximizing ? -Infinity : Infinity;
-  for (const c of moves) {
-    const r = dropRow(cells, c);
-    const who = maximizing ? me : opp;
-    cells[idx(r, c)] = who;
-    let val: number;
-    if (findWin(cells, r, c)) val = (maximizing ? 1 : -1) * (100000 + depth);
-    else val = search(cells, depth - 1, alpha, beta, !maximizing, me, opp);
-    cells[idx(r, c)] = 0;
-    if (maximizing) {
-      best = Math.max(best, val);
-      alpha = Math.max(alpha, val);
-    } else {
-      best = Math.min(best, val);
-      beta = Math.min(beta, val);
+    if (win || full) {
+      sfxGood();
+      const next: C4State = {
+        ...cur,
+        board: nextBoard,
+        winLine: win?.line ?? [],
+        winnerIdx: win?.winnerIdx ?? null,
+        done: true,
+      };
+      commit(next);
+      window.setTimeout(() => {
+        if (doneRef.current) return;
+        doneRef.current = true;
+        const winPlayer = win ? roster[win.winnerIdx] : null;
+        const standings = buildStandings(
+          roster.map((p, i) => ({
+            participant: p,
+            metric: win ? (i === win.winnerIdx ? 100 : 20) : 50,
+            scoreLabel: win ? (i === win.winnerIdx ? '4-in-a-row! 🏆' : 'Played') : 'Draw!',
+            award: win && i === win.winnerIdx ? 'Connect Champ' : undefined,
+          })),
+        );
+        onComplete({
+          winnerId: winPlayer?.id ?? myId,
+          standings,
+          summary: winPlayer ? `${winPlayer.name} connected 4!` : 'Board filled — Draw!',
+          soloScore:
+            mode === 'solo'
+              ? {
+                  primary: win?.winnerIdx === 0 ? 100 : full ? 50 : 10,
+                  label: win?.winnerIdx === 0 ? 'Beat RoboDrop!' : full ? 'Draw' : 'CPU won',
+                }
+              : undefined,
+        });
+      }, 1100);
+      return;
     }
-    if (beta <= alpha) break;
-  }
-  return best;
-}
 
-export function cpuColumn(state: C4State): number {
-  const me = state.turn + 1;
-  const opp = me === 1 ? 2 : 1;
-  const cells = [...state.cells];
-  const moves = [3, 2, 4, 1, 5, 0, 6].filter((c) => dropRow(cells, c) >= 0);
-  if (Math.random() < 0.1) return moves[Math.floor(Math.random() * moves.length)];
-  let bestCol = moves[0];
-  let bestVal = -Infinity;
-  for (const c of moves) {
-    const r = dropRow(cells, c);
-    cells[idx(r, c)] = me;
-    const val = findWin(cells, r, c)
-      ? 1e7
-      : search(cells, 4, -Infinity, Infinity, false, me, opp);
-    cells[idx(r, c)] = 0;
-    if (val > bestVal) {
-      bestVal = val;
-      bestCol = c;
-    }
-  }
-  return bestCol;
-}
+    sfxPop();
+    commit({
+      ...cur,
+      board: nextBoard,
+      turnIdx: (cur.turnIdx + 1) % roster.length,
+      turnEndsAt: Date.now() + TURN_MS,
+    });
+  };
 
-/* ---------- UI ---------- */
+  // Bot & shot-clock authority
+  useEffect(() => {
+    if (mode === 'party' && !isHost) return;
+    const id = window.setInterval(() => {
+      const cur = stateRef.current;
+      if (cur.done || doneRef.current) return;
+      const activePlayer = roster[cur.turnIdx];
+      if (!activePlayer) return;
 
-function Board({
-  state,
-  names,
-  ids,
-  meIndex,
-  canPlay,
-  onDrop,
-  onNudgePlayer,
-}: {
-  state: C4State;
-  names: string[];
-  ids: (string | undefined)[];
-  meIndex: number;
-  canPlay: boolean;
-  onDrop: (col: number) => void;
-  onNudgePlayer?: (playerId: string) => void;
-}) {
-  const myTurn = !state.over && meIndex >= 0 && state.turn === meIndex;
-  const iWon = state.over && state.winner > 0 && state.winner - 1 === meIndex;
-  useYourTurnPing(myTurn, state.over);
-  useOutcomeSound(state.over, iWon, meIndex >= 0);
+      const isBotTurn = Boolean(activePlayer.isBot) && Date.now() > cur.turnEndsAt - (TURN_MS - 650);
+      const timedOut = Date.now() >= cur.turnEndsAt;
+      if (isBotTurn || timedOut) {
+        const col = pickSmartCol(cur.board, cur.cols, cur.rows, cur.turnIdx);
+        if (col >= 0) playColumn(col, cur.turnIdx);
+      }
+    }, 300);
+    return () => clearInterval(id);
+  }, [mode, isHost, roster]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const discs = state.cells.filter(Boolean).length;
-  const turnName = names[state.turn] ?? `P${state.turn + 1}`;
-  const text = state.over
-    ? state.winner
-      ? `${names[state.winner - 1] ?? 'Someone'} connects four!`
-      : "It's a draw!"
-    : myTurn
-      ? 'Your turn — drop a disc'
-      : `Waiting for ${turnName}`;
+  const currentActor = roster[state.turnIdx];
+  const canLocalAct =
+    !state.done &&
+    currentActor &&
+    (currentActor.id === myId || (Boolean(currentActor.isLocal) && isHost));
+  const secs = Math.max(0, Math.ceil((state.turnEndsAt - now) / 1000));
+  const winSet = useMemo(() => new Set(state.winLine ?? []), [state.winLine]);
 
   return (
-    <div>
-      <TurnRoster
-        showGlyph
-        turn={state.turn}
-        meIndex={meIndex}
-        over={state.over}
-        seats={names.map((name, i) => ({ name, id: ids[i] }))}
-        onSeatTap={onNudgePlayer}
-      />
-      <TurnBanner over={state.over} myTurn={myTurn} turnIndex={state.turn} text={text} />
-      <Rules text="Drop discs. First to connect four in a row wins." />
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+      <div className="pp-hud-row">
+        <span className="pp-stat-pill">
+          {state.done
+            ? state.winnerIdx !== null
+              ? `🏆 ${roster[state.winnerIdx]?.name} wins!`
+              : '🤝 Draw!'
+            : `Turn: ${currentActor?.name}`}
+        </span>
+        <span className="pp-stat-pill">⏱ {secs}s</span>
+      </div>
+
+      <div className="pp-rival-strip">
+        {roster.map((p, idx) => (
+          <div
+            key={p.id}
+            className={`pp-rival-pill ${state.turnIdx === idx && !state.done ? 'lead' : ''}`}
+          >
+            <span
+              style={{
+                width: 14,
+                height: 14,
+                borderRadius: 99,
+                background: DISC_COLORS[idx % DISC_COLORS.length],
+                border: '2px solid var(--border)',
+                flexShrink: 0,
+              }}
+            />
+            <Character
+              config={p.avatar}
+              size={30}
+              mood={state.winnerIdx === idx ? 'excited' : state.turnIdx === idx ? 'happy' : 'idle'}
+            />
+            <div style={{ fontSize: 12, fontWeight: 900, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+              {p.name}
+            </div>
+          </div>
+        ))}
+      </div>
+
       <div
-        className={`c4-board ${canPlay ? 'can-play' : ''}`}
-        role="group"
-        aria-label={`Connect Four board, ${discs} discs played`}
+        className="pp-c4-board"
+        style={{ gridTemplateColumns: `repeat(${state.cols}, 1fr)` }}
         data-sfx="off"
       >
-        {Array.from({ length: COLS }, (_, c) => {
-          const full = dropRow(state.cells, c) < 0;
+        {state.board.map((val, i) => {
+          const col = i % state.cols;
           return (
             <button
-              key={c}
+              key={i}
               type="button"
-              className="c4-col"
-              disabled={!canPlay || full}
-              aria-label={`Drop in column ${c + 1}`}
-              onClick={() => onDrop(c)}
+              disabled={!canLocalAct}
+              onClick={() => canLocalAct && playColumn(col, state.turnIdx)}
+              className={`pp-c4-cell ${winSet.has(i) ? 'win' : ''}`}
+              style={
+                val >= 0
+                  ? { background: DISC_COLORS[val % DISC_COLORS.length], color: '#1b2434' }
+                  : undefined
+              }
+              aria-label={`Column ${col + 1}`}
             >
-              {Array.from({ length: ROWS }, (_, r) => {
-                const i = idx(r, c);
-                const v = state.cells[i];
-                return (
-                  <span key={r} className="c4-slot">
-                    {v ? (
-                      <span
-                        className={`c4-disc seat-${v} ${i === state.last ? 'drop' : ''} ${
-                          state.win.includes(i) ? 'win' : ''
-                        }`}
-                        style={{ ['--drop' as string]: r + 1 }}
-                      >
-                        {SEAT_GLYPHS[v - 1]}
-                      </span>
-                    ) : null}
-                  </span>
-                );
-              })}
+              {val >= 0 ? <span className="pp-cb-tag">{val + 1}</span> : null}
             </button>
           );
         })}
       </div>
+
+      <p className="pp-rule-line">Drop discs to connect 4! 15-second shot clock keeps turns snappy.</p>
     </div>
   );
 }
-
-function scoreLabel(state: C4State, meIdx: number, cpu: boolean): string {
-  if (!state.winner) return 'Draw';
-  if (state.winner - 1 === meIdx) return cpu ? 'You win!' : 'Winner!';
-  return cpu ? 'CPU wins' : 'Lost';
-}
-
-function SoloView({ initialState, player, onFinish, onStateChange }: SoloGameProps<C4State>) {
-  const [state, setState] = useState(initialState);
-  const finished = useRef(false);
-
-  useEffect(() => {
-    setState(initialState);
-    finished.current = false;
-  }, [initialState]);
-
-  const finish = (s: C4State) => {
-    if (finished.current) return;
-    finished.current = true;
-    const won = s.winner === 1;
-    window.setTimeout(
-      () =>
-        onFinish({
-          score: {
-            primary: won ? 1 : 0,
-            label: scoreLabel(s, 0, true),
-          },
-          detail: won ? 'Four in a row!' : s.winner ? 'The CPU got you this time.' : undefined,
-        }),
-      900,
-    );
-  };
-
-  useEffect(() => {
-    if (state.over) {
-      finish(state);
-      return;
-    }
-    if (state.turn !== 1) return;
-    const t = window.setTimeout(() => {
-      setState((s) => {
-        if (s.over || s.turn !== 1) return s;
-        const next = applyDrop(s, cpuColumn(s));
-        onStateChange?.(next);
-        return next;
-      });
-    }, 550);
-    return () => clearTimeout(t);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [state]);
-
-  const play = (col: number) => {
-    if (state.turn !== 0 || state.over) return;
-    if (dropRow(state.cells, col) < 0) {
-      sfxBad();
-      return;
-    }
-    sfxPop();
-    setState((s) => {
-      const next = applyDrop(s, col);
-      onStateChange?.(next);
-      return next;
-    });
-  };
-
-  return (
-    <Board
-      state={state}
-      names={[player.name, 'CPU']}
-      ids={[player.id, undefined]}
-      meIndex={0}
-      canPlay={state.turn === 0 && !state.over}
-      onDrop={play}
-    />
-  );
-}
-
-function TurnView({ state: rawState, player, players, onStateChange, onFinish, onNudgePlayer }: TurnGameProps<C4State>) {
-  const state = useMemo(() => ({ ...rawState, win: rawState.win ?? [] }), [rawState]);
-  const seats = players.slice(0, MAX_PLAYERS);
-  const meIndex = seats.findIndex((p) => p.id === player.id);
-  const canPlay = !state.over && meIndex >= 0 && state.turn === meIndex;
-
-  const play = (col: number) => {
-    if (!canPlay) return;
-    if (dropRow(state.cells, col) < 0) {
-      sfxBad();
-      return;
-    }
-    sfxPop();
-    const next = applyDrop(state, col);
-    onStateChange(next);
-    if (next.over) {
-      const winnerId = next.winner ? seats[next.winner - 1]?.id : undefined;
-      onFinish({
-        score: { primary: next.winner - 1 === meIndex ? 1 : 0, label: scoreLabel(next, meIndex, false) },
-        winnerId,
-      });
-    }
-  };
-
-  return (
-    <Board
-      state={state}
-      names={seats.map((p, i) => p.name || `P${i + 1}`)}
-      ids={seats.map((p) => p.id)}
-      meIndex={meIndex}
-      canPlay={canPlay}
-      onDrop={play}
-      onNudgePlayer={onNudgePlayer}
-    />
-  );
-}
-
-export const connectFourGame: GameDefinition<C4State> = {
-  id: 'connect-four',
-  title: 'Connect Four',
-  blurb: 'Drop discs. First to four in a row wins.',
-  emoji: '🔴',
-  accent: 'var(--red)',
-  modes: ['solo', 'turn'],
-  category: 'versus',
-  restart: 'game',
-  daily: false,
-  howTo: [
-    'Tap a column to drop your disc to the bottom.',
-    'Line up four of your discs in a row, column or diagonal.',
-    'Block your opponent — first to four wins. 2–4 players.',
-  ],
-  rules: 'Drop discs; first to connect four wins. Supports 2–4 players.',
-  createInitialState: createC4State,
-  SoloView,
-  TurnView,
-  isFinished: (s) => s.over,
-  getScoresFromState: (s, players) => {
-    const out: Record<string, ScoreValue> = {};
-    const discs = s.cells.filter(Boolean).length;
-    players.slice(0, s.playerCount).forEach((p, i) => {
-      const mine = s.cells.filter((x) => x === i + 1).length;
-      out[p.id] = s.over
-        ? { primary: s.winner === i + 1 ? 1 : 0, label: s.winner === i + 1 ? 'Winner!' : s.winner ? 'Lost' : 'Draw', progress: 1 }
-        : { primary: 0, label: `${mine} discs`, progress: discs / (COLS * ROWS) };
-    });
-    return out;
-  },
-};

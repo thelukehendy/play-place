@@ -1,85 +1,68 @@
 import type { ComponentType } from 'react';
+import type { AvatarConfig } from '../lib/avatar';
+import type { PlayerScore, RoomData, RoundStanding } from '../multiplayer/rooms';
 
-export type GameMode = 'solo' | 'race' | 'turn';
+export type GameCategory = 'action' | 'party' | 'strategy' | 'words';
 
-export type PlayerInfo = {
+export type GameParticipant = {
   id: string;
   name: string;
+  avatar: AvatarConfig;
+  isBot?: boolean;
+  isLocal?: boolean;
 };
 
-export type ScoreValue = {
-  /** Higher is better unless lowerIsBetter */
-  primary: number;
-  label: string;
-  lowerIsBetter?: boolean;
-  /** 0–1 progress toward finish, for live multiplayer bars */
-  progress?: number;
+export type GameFinishResult = {
+  winnerId: string;
+  standings: RoundStanding[];
+  summary: string;
+  soloScore?: { primary: number; label: string; lowerIsBetter?: boolean };
 };
 
-export type GameFinishPayload = {
-  score: ScoreValue;
-  detail?: string;
-};
-
-export type SoloGameProps<S> = {
+export type GameStageProps = {
+  mode: 'solo' | 'party';
   seed: number;
-  player: PlayerInfo;
-  initialState: S;
-  onFinish: (payload: GameFinishPayload) => void;
-  onStateChange?: (state: S) => void;
+  myId: string;
+  isHost: boolean;
+  participants: GameParticipant[];
+  room?: RoomData | null;
+  onLiveScore?: (score: PlayerScore) => void;
+  onComplete: (result: GameFinishResult) => void;
 };
 
-export type RaceGameProps<S> = {
-  seed: number;
-  player: PlayerInfo;
-  players: PlayerInfo[];
-  initialState: S;
-  remoteScores: Record<string, ScoreValue | undefined>;
-  onLocalScore: (score: ScoreValue) => void;
-  onFinish: (payload: GameFinishPayload) => void;
-  finishedPlayers: string[];
-};
-
-export type TurnGameProps<S> = {
-  seed: number;
-  player: PlayerInfo;
-  players: PlayerInfo[];
-  state: S;
-  onStateChange: (state: S) => void;
-  onFinish: (payload: GameFinishPayload & { winnerId?: string }) => void;
-  /** Optional: tap another seat to nudge them (multiplayer). */
-  onNudgePlayer?: (playerId: string) => void;
-};
-
-export type GameCategory = 'versus' | 'reflex' | 'puzzle' | 'words';
-
-export type GameDefinition<S = unknown> = {
+export type GameDefinition = {
   id: string;
   title: string;
-  blurb: string;
   emoji: string;
   accent: string;
-  modes: GameMode[];
   category: GameCategory;
-  /** Label for the solo reshuffle button; 'none' hides it. */
-  restart: 'puzzle' | 'level' | 'game' | 'none';
-  /** Eligible for the seeded daily challenge. */
-  daily: boolean;
-  /** Short 2–3 step explainer shown on first play and from the "?" button. */
-  howTo: string[];
-  /** one-line rule shown in-game */
-  rules: string;
-  createInitialState: (seed: number, players: PlayerInfo[]) => S;
-  SoloView: ComponentType<SoloGameProps<S>>;
-  RaceView?: ComponentType<RaceGameProps<S>>;
-  TurnView?: ComponentType<TurnGameProps<S>>;
-  /** for turn-based: derive scores from shared state */
-  getScoresFromState?: (state: S, players: PlayerInfo[]) => Record<string, ScoreValue>;
-  isFinished?: (state: S) => boolean;
+  rule: string;
+  badge: string;
+  daily?: boolean;
+  Component: ComponentType<GameStageProps>;
 };
 
-export function compareScores(a: ScoreValue, b: ScoreValue): number {
-  const lower = a.lowerIsBetter || b.lowerIsBetter;
-  if (lower) return a.primary - b.primary;
-  return b.primary - a.primary;
+export function buildStandings(
+  rows: {
+    participant: GameParticipant;
+    metric: number;
+    scoreLabel: string;
+    lowerIsBetter?: boolean;
+    award?: string;
+  }[],
+): RoundStanding[] {
+  const sorted = [...rows].sort((a, b) =>
+    a.lowerIsBetter ? a.metric - b.metric : b.metric - a.metric,
+  );
+  const ptsTable = [100, 75, 55, 40, 30, 20];
+  return sorted.map((row, i) => ({
+    playerId: row.participant.id,
+    name: row.participant.name,
+    avatar: row.participant.avatar,
+    rank: i + 1,
+    roundPts: ptsTable[i] ?? 15,
+    totalPts: 0,
+    scoreLabel: row.scoreLabel,
+    ...(row.award ? { award: row.award } : {}),
+  }));
 }
